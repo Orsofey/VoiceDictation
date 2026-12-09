@@ -13,7 +13,6 @@ from pathlib import Path
 from dataclasses import dataclass
 
 import webview
-import numpy as np
 import speech_recognition as sr
 from pynput import keyboard
 from pynput.keyboard import Controller, Key
@@ -177,33 +176,15 @@ body {{
                 on_top=True,
                 background_color='#1a1a2e'
             )
-            webview.start()
         else:
             self.window.load_html(html)
             
-        # Позиционировать по центру экрана
-        self._center_window()
-        
-    def _center_window(self):
-        """Центрировать окно"""
-        if sys.platform == 'win32' and self.window:
-            try:
-                import ctypes
-                user32 = ctypes.windll.user32
-                screen_width = user32.GetSystemMetrics(0)
-                screen_height = user32.GetSystemMetrics(1)
-                
-                x = (screen_width - 400) // 2
-                y = screen_height - 250
-                
-                # Найти hwnd и переместить
-                # Упрощенно - просто скрыть/показать
-            except:
-                pass
-                
     def _hide_window(self):
         if self.window:
-            self.window.hide()
+            try:
+                self.window.hide()
+            except:
+                pass
             
     def _insert_text(self, text):
         """Вставить текст в активное окно"""
