@@ -77,4 +77,7 @@ Thumbs.db
 
 # Build artifacts
 VoiceDictation.exe
+_internal/
+build/
+dist/
 *.ico
