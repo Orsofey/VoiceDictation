@@ -1,0 +1,6 @@
+pywebview>=4.4.0
+pynput>=1.7.6
+speechrecognition>=3.10.0
+pyaudio>=0.2.11
+pyperclip>=1.8.2
+pyinstaller>=6.0.0
