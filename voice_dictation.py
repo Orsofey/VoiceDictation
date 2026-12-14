@@ -1,93 +1,384 @@
 """
-Voice Dictation - приложение для голосового ввода текста
-Зажмите Ctrl или Shift, говорите, отпустите - текст вставится в активное окно
+Voice Dictation - ядро приложения для голосового ввода текста (в стиле Aqua Voice).
+Обеспечивает запись звука с низкой задержкой, быструю локальную транскрибацию
+через faster-whisper, приятные синтезированные звуки, гибкие горячие клавиши
+(одиночные и комбинации) и надёжную вставку текста в любое активное окно.
 """
 
 import sys
 import os
+import io
+import wave
+import struct
+import math
 import time
 import threading
-import queue
 import json
 import logging
-from pathlib import Path
-from dataclasses import dataclass, asdict
-from typing import Optional, Callable, List
 import ctypes
-from ctypes import wintypes
+from pathlib import Path
+from dataclasses import dataclass, asdict, fields
+from typing import Optional, Callable, List, Set, Tuple
+import queue
 
-import webview
+# Фикс кодировки в Windows
+if sys.platform == 'win32':
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding='utf-8')
+        except Exception:
+            pass
+    try:
+        ctypes.windll.kernel32.SetConsoleOutputCP(65001)
+    except Exception:
+        pass
+
 import numpy as np
 
-# Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 log = logging.getLogger(__name__)
 
-# Константы Windows
-GWL_EXSTYLE = -20
-WS_EX_TOPMOST = 0x8
-WS_EX_TOOLWINDOW = 0x80
-WS_EX_NOACTIVATE = 0x08000000
-WS_EX_APPWINDOW = 0x40000
-SWP_NOACTIVATE = 0x10
-SWP_SHOWWINDOW = 0x40
-SWP_NOSIZE = 0x1
-SWP_NOZORDER = 0x4
-HWND_TOPMOST = -1
+# Поддерживаемые одиночные клавиши и модификаторы
+SINGLE_KEYS = {
+    'ctrl', 'ctrl_l', 'ctrl_r',
+    'shift', 'shift_l', 'shift_r',
+    'alt', 'alt_l', 'alt_r', 'alt_gr',
+    'cmd', 'cmd_l', 'cmd_r',
+    'caps_lock', 'space', 'tab', 'insert', 'pause', 'scroll_lock', 'num_lock',
+    'f1', 'f2', 'f3', 'f4', 'f5', 'f6', 'f7', 'f8', 'f9', 'f10', 'f11', 'f12',
+}
 
-OFFSCREEN = -20000
+# Популярные пресеты для быстрого выбора в настройках
+PRESET_TRIGGERS = [
+    'ctrl',
+    'ctrl_r',
+    'ctrl_l',
+    'alt_r',
+    'shift_r',
+    'caps_lock',
+    'ctrl+space',
+    'alt+space',
+    'ctrl+shift',
+    'f9',
+    'f10',
+    'insert',
+]
 
+VALID_TRIGGERS = SINGLE_KEYS | set(PRESET_TRIGGERS)
+
+_KEY_LABELS = {
+    'ctrl': 'Ctrl (любой)',
+    'ctrl_l': 'Левый Ctrl',
+    'ctrl_r': 'Правый Ctrl',
+    'shift': 'Shift (любой)',
+    'shift_l': 'Левый Shift',
+    'shift_r': 'Правый Shift',
+    'alt': 'Alt (любой)',
+    'alt_l': 'Левый Alt',
+    'alt_r': 'Правый Alt',
+    'alt_gr': 'AltGr',
+    'cmd': 'Win',
+    'cmd_l': 'Левый Win',
+    'cmd_r': 'Правый Win',
+    'caps_lock': 'Caps Lock',
+    'space': 'Space',
+    'tab': 'Tab',
+    'insert': 'Insert',
+    'pause': 'Pause',
+    'scroll_lock': 'Scroll Lock',
+    'num_lock': 'Num Lock',
+}
+
+_MODIFIER_ALIASES = {
+    'ctrl_l': 'ctrl',
+    'ctrl_r': 'ctrl',
+    'shift_l': 'shift',
+    'shift_r': 'shift',
+    'alt_l': 'alt',
+    'alt_r': 'alt',
+    'alt_gr': 'alt',
+    'cmd_l': 'cmd',
+    'cmd_r': 'cmd',
+}
+
+
+def normalize_trigger_key(key: str) -> str:
+    """Нормализовать строку горячей клавиши или комбинации."""
+    if not key or not isinstance(key, str):
+        return "ctrl"
+    parts = [p.strip().lower() for p in key.split('+') if p.strip()]
+    if not parts:
+        return "ctrl"
+    # Убираем дубликаты, сохраняя порядок
+    seen = []
+    for p in parts:
+        if p not in seen:
+            seen.append(p)
+    return '+'.join(seen)
+
+
+def is_valid_trigger(key: str) -> bool:
+    """Проверить, что строка горячей клавиши корректна."""
+    norm = normalize_trigger_key(key)
+    parts = norm.split('+')
+    if not parts or len(parts) > 3:
+        return False
+    for part in parts:
+        if part in SINGLE_KEYS:
+            continue
+        if len(part) == 1 and part.isalnum():
+            continue
+        return False
+    return True
+
+
+def format_trigger_key(key: str) -> str:
+    """Отформатировать клавишу/комбинацию для отображения пользователю."""
+    norm = normalize_trigger_key(key)
+    parts = norm.split('+')
+    formatted = []
+    for p in parts:
+        if p in _KEY_LABELS:
+            formatted.append(_KEY_LABELS[p])
+        else:
+            formatted.append(p.upper())
+    return ' + '.join(formatted)
+
+
+def pynput_key_to_name(key) -> Optional[str]:
+    """Преобразовать объект клавиши pynput в каноническое имя."""
+    try:
+        from pynput import keyboard as kb
+    except ImportError:
+        return None
+
+    special_map = {
+        kb.Key.ctrl: 'ctrl',
+        kb.Key.ctrl_l: 'ctrl_l',
+        kb.Key.ctrl_r: 'ctrl_r',
+        kb.Key.shift: 'shift',
+        kb.Key.shift_l: 'shift_l',
+        kb.Key.shift_r: 'shift_r',
+        kb.Key.alt: 'alt',
+        kb.Key.alt_l: 'alt_l',
+        kb.Key.alt_r: 'alt_r',
+        kb.Key.alt_gr: 'alt_gr',
+        kb.Key.cmd: 'cmd',
+        kb.Key.cmd_l: 'cmd_l',
+        kb.Key.cmd_r: 'cmd_r',
+        kb.Key.caps_lock: 'caps_lock',
+        kb.Key.space: 'space',
+        kb.Key.tab: 'tab',
+        kb.Key.esc: 'esc',
+    }
+    for attr in ('insert', 'pause', 'scroll_lock', 'num_lock'):
+        k = getattr(kb.Key, attr, None)
+        if k is not None:
+            special_map[k] = attr
+    for n in range(1, 13):
+        k = getattr(kb.Key, f'f{n}', None)
+        if k is not None:
+            special_map[k] = f'f{n}'
+
+    if key in special_map:
+        return special_map[key]
+
+    char = getattr(key, 'char', None)
+    if char and len(char) == 1:
+        # Обработка управляющих символов (Ctrl+A..Z -> \x01..\x1a)
+        code = ord(char)
+        if 1 <= code <= 26:
+            return chr(code + 96)
+        if char.isalnum():
+            return char.lower()
+
+    vk = getattr(key, 'vk', None)
+    if vk is not None:
+        if 65 <= vk <= 90:
+            return chr(vk + 32)
+        if 48 <= vk <= 57:
+            return chr(vk)
+    return None
+
+
+def _matches_part(expected_part: str, pressed_names: Set[str]) -> bool:
+    """Проверить, нажата ли требуемая клавиша с учётом общих модификаторов."""
+    if expected_part in pressed_names:
+        return True
+    if expected_part in ('ctrl', 'shift', 'alt', 'cmd'):
+        for p in pressed_names:
+            if _MODIFIER_ALIASES.get(p) == expected_part:
+                return True
+    return False
+
+
+def _make_trigger_checker(trigger_name: str):
+    """Создать функцию проверки одиночной клавиши для совместимости."""
+    norm = normalize_trigger_key(trigger_name)
+
+    def checker(key) -> bool:
+        name = pynput_key_to_name(key)
+        if not name:
+            return False
+        return _matches_part(norm, {name})
+
+    return checker
+
+
+TRIGGERS = {k: _make_trigger_checker(k) for k in VALID_TRIGGERS}
+
+
+# ============================================================================
+# Синтез приятных UI-звуков в памяти (без внешних файлов и блокировки)
+# ============================================================================
+
+def _synthesize_wav(notes: List[Tuple[float, float, float]], sample_rate: int = 44100) -> bytes:
+    """Сгенерировать мягкий полифонический WAV в памяти.
+    notes: список кортежей (start_sec, duration_sec, freq_hz)
+    """
+    total_dur = max(s + d for s, d, _ in notes) + 0.02
+    num_samples = int(total_dur * sample_rate)
+    buf = np.zeros(num_samples, dtype=np.float32)
+
+    for start_s, dur_s, freq in notes:
+        i0 = int(start_s * sample_rate)
+        n = int(dur_s * sample_rate)
+        if i0 + n > num_samples:
+            n = num_samples - i0
+        if n <= 0:
+            continue
+        t = np.linspace(0.0, dur_s, n, endpoint=False, dtype=np.float32)
+        # Мягкая огибающая: быстрая атака 8мс и плавное экспоненциальное затухание
+        attack = np.minimum(1.0, t / 0.008)
+        decay = np.exp(-t * (5.5 / max(dur_s, 0.05)))
+        env = attack * decay
+        # Основной тон + лёгкая октавная гармоника для "стеклянного" тембра как в Aqua
+        wave_sig = 0.82 * np.sin(2.0 * np.pi * freq * t) + 0.18 * np.sin(2.0 * np.pi * (freq * 2.0) * t)
+        buf[i0:i0 + n] += 0.28 * env * wave_sig
+
+    buf = np.clip(buf, -0.95, 0.95)
+    pcm = (buf * 32767.0).astype(np.int16)
+
+    out = io.BytesIO()
+    with wave.open(out, 'wb') as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm.tobytes())
+    return out.getvalue()
+
+
+_SOUND_CACHE: dict = {}
+
+
+def _get_sound_bytes(kind: str) -> Optional[bytes]:
+    if kind in _SOUND_CACHE:
+        return _SOUND_CACHE[kind]
+    specs = {
+        'start': [(0.0, 0.075, 587.33), (0.045, 0.11, 880.0)],        # D5 -> A5 (мягкий подъём)
+        'stop': [(0.0, 0.07, 659.25), (0.04, 0.09, 493.88)],          # E5 -> B4 (мягкий спуск)
+        'done': [(0.0, 0.09, 1046.50)],                               # C6 (короткий кристальный клик)
+        'cancel': [(0.0, 0.08, 392.00), (0.05, 0.09, 329.63)],        # G4 -> E4
+        'error': [(0.0, 0.09, 293.66), (0.11, 0.12, 261.63)],         # D4 -> C4
+    }
+    notes = specs.get(kind)
+    if not notes:
+        return None
+    data = _synthesize_wav(notes)
+    _SOUND_CACHE[kind] = data
+    return data
+
+
+def _play_beep(kind: str):
+    """Асинхронно воспроизвести мягкий UI-звук (не блокирует поток)."""
+    if sys.platform != 'win32':
+        return
+    try:
+        import winsound
+        wav_bytes = _get_sound_bytes(kind)
+        if wav_bytes:
+            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+    except Exception as e:
+        log.debug(f"Не удалось воспроизвести звук {kind}: {e}")
+
+
+# ============================================================================
+# Настройки
+# ============================================================================
 
 @dataclass
 class Settings:
-    """Настройки приложения"""
-    trigger_key: str = "ctrl"  # 'ctrl' или 'shift'
+    trigger_key: str = "ctrl"
+    activation_mode: str = "hold"  # "hold" (удерживать) или "toggle" (нажать/нажать)
     language: str = "ru"
     show_popup: bool = True
     auto_paste: bool = True
     play_sounds: bool = True
-    model_size: str = "base"  # tiny, base, small, medium
-    device: str = "cpu"  # cpu или cuda
+    model_size: str = "base"
+    device: str = "cpu"
     popup_opacity: float = 0.95
     history_enabled: bool = True
-    
+    show_waveform: bool = True
+
     def to_dict(self):
         return asdict(self)
-    
+
     @classmethod
     def from_dict(cls, data):
-        return cls(**data)
+        known = {f.name for f in fields(cls)}
+        filtered = {k: v for k, v in data.items() if k in known}
+        inst = cls(**filtered)
+        inst.trigger_key = normalize_trigger_key(inst.trigger_key)
+        if not is_valid_trigger(inst.trigger_key):
+            inst.trigger_key = "ctrl"
+        if inst.activation_mode not in ("hold", "toggle"):
+            inst.activation_mode = "hold"
+        if inst.popup_opacity < 0.5:
+            inst.popup_opacity = 0.5
+        if inst.popup_opacity > 1.0:
+            inst.popup_opacity = 1.0
+        return inst
 
+
+# ============================================================================
+# Запись аудио с низкой задержкой
+# ============================================================================
 
 class AudioRecorder:
-    """Запись аудио с микрофона"""
-    
-    def __init__(self, sample_rate=16000, chunk_duration=0.5):
+    def __init__(self, sample_rate=16000, chunk_duration=0.032):
         self.sample_rate = sample_rate
         self.chunk_duration = chunk_duration
-        self.chunk_samples = int(sample_rate * chunk_duration)
+        # 512 сэмплов при 16кГц = 32мс: плавная анимация ~31 FPS и минимальная задержка остановки
+        self.chunk_samples = max(256, int(sample_rate * chunk_duration))
         self.is_recording = False
         self.audio_buffer = []
         self.stream = None
         self._pa = None
-        
+        self._level_lock = threading.Lock()
+        self._latest_level = 0.0
+
     def start(self):
-        """Начать запись"""
         import pyaudio
-        
         self._pa = pyaudio.PyAudio()
         self.audio_buffer = []
         self.is_recording = True
-        
+
         def callback(in_data, frame_count, time_info, status):
             if self.is_recording:
                 audio_data = np.frombuffer(in_data, dtype=np.int16)
-                self.audio_buffer.append(audio_data.astype(np.float32) / 32768.0)
+                float_chunk = audio_data.astype(np.float32) / 32768.0
+                self.audio_buffer.append(float_chunk)
+                if len(float_chunk) > 0:
+                    rms = float(np.sqrt(np.mean(float_chunk * float_chunk)))
+                    # Небольшая нормализация для визуализации речи
+                    norm_level = min(1.0, rms * 5.5)
+                    with self._level_lock:
+                        self._latest_level = norm_level
             return (in_data, pyaudio.paContinue)
-        
+
         self.stream = self._pa.open(
             format=pyaudio.paInt16,
             channels=1,
@@ -96,411 +387,368 @@ class AudioRecorder:
             frames_per_buffer=self.chunk_samples,
             stream_callback=callback
         )
-        
         self.stream.start_stream()
         log.info("Аудио запись начата")
-        
+
     def stop(self):
-        """Остановить запись и вернуть аудио данные"""
         self.is_recording = False
-        
+        with self._level_lock:
+            self._latest_level = 0.0
+
         if self.stream:
-            self.stream.stop_stream()
-            self.stream.close()
-            self.stream = None
-            
+            try:
+                self.stream.stop_stream()
+                self.stream.close()
+            except Exception:
+                pass
+            finally:
+                self.stream = None
         if self._pa:
-            self._pa.terminate()
-            self._pa = None
-            
+            try:
+                self._pa.terminate()
+            except Exception:
+                pass
+            finally:
+                self._pa = None
+
         if self.audio_buffer:
             audio = np.concatenate(self.audio_buffer)
             self.audio_buffer = []
-            log.info(f"Аудио запись завершена: {len(audio)/self.sample_rate:.1f} сек")
+            log.info(f"Аудио запись завершена: {len(audio) / self.sample_rate:.2f} сек")
             return audio
-        
         return np.array([], dtype=np.float32)
 
+    def get_level(self) -> float:
+        with self._level_lock:
+            return self._latest_level
+
+
+# ============================================================================
+# Надёжная вставка текста в любое активное окно Windows
+# ============================================================================
 
 class TextInserter:
-    """Вставка текста в активное окно"""
-    
+    """Вставка текста в активное окно через SendInput (с корректной структурой INPUT) + fallback."""
+
     def __init__(self):
-        self.clipboard_lock = threading.Lock()
-        
+        self._lock = threading.Lock()
+        self._use_win32 = self._check_win32()
+
+    def _check_win32(self) -> bool:
+        try:
+            import win32clipboard  # noqa: F401
+            import win32con  # noqa: F401
+            import win32api  # noqa: F401
+            import win32gui  # noqa: F401
+            return True
+        except ImportError:
+            return sys.platform == 'win32'
+
     def insert(self, text: str, press_enter: bool = False) -> dict:
-        """
-        Вставить текст в активное окно
-        Использует буфер обмена + Ctrl+V для надежности
-        """
         if sys.platform != 'win32':
             return {'success': False, 'error': 'Поддерживается только Windows'}
-            
+        if not text:
+            return {'success': False, 'error': 'Пустой текст'}
         try:
             import pyperclip
-            from pynput.keyboard import Controller, Key
-            
-            # Сохранить текущий буфер
-            original = pyperclip.paste()
-            
-            # Копировать текст
-            pyperclip.copy(text)
-            
-            # Небольшая задержка для стабильности
-            time.sleep(0.1)
-            
-            # Отправить Ctrl+V
-            keyboard = Controller()
-            with keyboard.pressed(Key.ctrl):
-                keyboard.press('v')
-                keyboard.release('v')
-                
-            time.sleep(0.1)
-            
-            if press_enter:
-                keyboard.press(Key.enter)
-                keyboard.release(Key.enter)
-                
-            # Восстановить буфер через небольшую задержку
-            def restore_clipboard():
-                time.sleep(0.5)
+
+            with self._lock:
                 try:
-                    pyperclip.copy(original)
-                except:
-                    pass
-                    
-            threading.Thread(target=restore_clipboard, daemon=True).start()
-            
-            return {'success': True, 'method': 'paste'}
-            
+                    original = pyperclip.paste()
+                except Exception:
+                    original = ""
+
+                pyperclip.copy(text)
+                time.sleep(0.05)
+
+                # Отпустить возможные залипшие модификаторы перед Ctrl+V
+                self._release_modifiers()
+
+                success = False
+                method = 'sendinput'
+
+                if self._use_win32:
+                    success = self._insert_send_input()
+                    if success:
+                        log.info("Текст вставлен через SendInput Ctrl+V")
+
+                if not success:
+                    method = 'pynput'
+                    success = self._insert_ctrl_v()
+                    if success:
+                        log.info("Текст вставлен через pynput Ctrl+V")
+
+                if not success:
+                    method = 'unicode'
+                    success = self._insert_unicode_typing(text)
+                    if success:
+                        log.info("Текст вставлен через SendInput Unicode")
+
+                if press_enter and success:
+                    try:
+                        from pynput.keyboard import Controller, Key
+                        kb = Controller()
+                        kb.press(Key.enter)
+                        kb.release(Key.enter)
+                    except Exception:
+                        pass
+
+                def restore():
+                    time.sleep(0.7)
+                    try:
+                        current = pyperclip.paste()
+                        if current == text:
+                            pyperclip.copy(original)
+                    except Exception:
+                        pass
+
+                threading.Thread(target=restore, daemon=True).start()
+                return {'success': success, 'method': method}
         except Exception as e:
             log.error(f"Ошибка вставки текста: {e}")
             return {'success': False, 'error': str(e)}
 
+    def _release_modifiers(self):
+        """Убедиться, что модификаторы (Alt/Shift/Win) не мешают Ctrl+V."""
+        try:
+            user32 = ctypes.windll.user32
+            KEYEVENTF_KEYUP = 0x0002
+            for vk in (0x12, 0xA4, 0xA5, 0x10, 0xA0, 0xA1, 0x5B, 0x5C):
+                if user32.GetAsyncKeyState(vk) & 0x8000:
+                    user32.keybd_event(vk, 0, KEYEVENTF_KEYUP, 0)
+        except Exception:
+            pass
+
+    def _insert_ctrl_v(self) -> bool:
+        try:
+            from pynput.keyboard import Controller, Key
+            keyboard = Controller()
+            with keyboard.pressed(Key.ctrl):
+                keyboard.press('v')
+                keyboard.release('v')
+            return True
+        except Exception as e:
+            log.warning(f"Ctrl+V не сработал: {e}")
+            return False
+
+    @staticmethod
+    def _build_input_types():
+        from ctypes import wintypes
+        ULONG_PTR = ctypes.c_ulonglong if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_ulong
+
+        class MOUSEINPUT(ctypes.Structure):
+            _fields_ = [
+                ("dx", wintypes.LONG),
+                ("dy", wintypes.LONG),
+                ("mouseData", wintypes.DWORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class KEYBDINPUT(ctypes.Structure):
+            _fields_ = [
+                ("wVk", wintypes.WORD),
+                ("wScan", wintypes.WORD),
+                ("dwFlags", wintypes.DWORD),
+                ("time", wintypes.DWORD),
+                ("dwExtraInfo", ULONG_PTR),
+            ]
+
+        class HARDWAREINPUT(ctypes.Structure):
+            _fields_ = [
+                ("uMsg", wintypes.DWORD),
+                ("wParamL", wintypes.WORD),
+                ("wParamH", wintypes.WORD),
+            ]
+
+        class _INPUT_UNION(ctypes.Union):
+            _fields_ = [
+                ("mi", MOUSEINPUT),
+                ("ki", KEYBDINPUT),
+                ("hi", HARDWAREINPUT),
+            ]
+
+        class INPUT(ctypes.Structure):
+            _anonymous_ = ("_union",)
+            _fields_ = [
+                ("type", wintypes.DWORD),
+                ("_union", _INPUT_UNION),
+            ]
+
+        return INPUT
+
+    def _insert_send_input(self) -> bool:
+        """Вставка через Win32 SendInput (Ctrl+V) с корректным sizeof(INPUT)."""
+        try:
+            INPUT = self._build_input_types()
+            INPUT_KEYBOARD = 1
+            KEYEVENTF_KEYUP = 0x0002
+            VK_CONTROL = 0x11
+            VK_V = 0x56
+
+            inputs = (INPUT * 4)()
+            inputs[0].type = INPUT_KEYBOARD
+            inputs[0].ki.wVk = VK_CONTROL
+            inputs[0].ki.dwFlags = 0
+
+            inputs[1].type = INPUT_KEYBOARD
+            inputs[1].ki.wVk = VK_V
+            inputs[1].ki.dwFlags = 0
+
+            inputs[2].type = INPUT_KEYBOARD
+            inputs[2].ki.wVk = VK_V
+            inputs[2].ki.dwFlags = KEYEVENTF_KEYUP
+
+            inputs[3].type = INPUT_KEYBOARD
+            inputs[3].ki.wVk = VK_CONTROL
+            inputs[3].ki.dwFlags = KEYEVENTF_KEYUP
+
+            sent = ctypes.windll.user32.SendInput(4, ctypes.byref(inputs), ctypes.sizeof(INPUT))
+            if sent != 4:
+                log.warning(f"SendInput отправил {sent}/4 событий (err={ctypes.GetLastError()})")
+                return False
+            return True
+        except Exception as e:
+            log.warning(f"SendInput не сработал: {e}")
+            return False
+
+    def _insert_unicode_typing(self, text: str) -> bool:
+        """Прямой ввод Unicode-символов через SendInput (fallback для терминалов/особых окон)."""
+        try:
+            INPUT = self._build_input_types()
+            INPUT_KEYBOARD = 1
+            KEYEVENTF_UNICODE = 0x0004
+            KEYEVENTF_KEYUP = 0x0002
+
+            events = []
+            for ch in text:
+                code = ord(ch)
+                ev_down = INPUT()
+                ev_down.type = INPUT_KEYBOARD
+                ev_down.ki.wVk = 0
+                ev_down.ki.wScan = code
+                ev_down.ki.dwFlags = KEYEVENTF_UNICODE
+                events.append(ev_down)
+
+                ev_up = INPUT()
+                ev_up.type = INPUT_KEYBOARD
+                ev_up.ki.wVk = 0
+                ev_up.ki.wScan = code
+                ev_up.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP
+                events.append(ev_up)
+
+            if not events:
+                return False
+            arr = (INPUT * len(events))(*events)
+            sent = ctypes.windll.user32.SendInput(len(events), ctypes.byref(arr), ctypes.sizeof(INPUT))
+            return sent == len(events)
+        except Exception as e:
+            log.warning(f"Unicode SendInput не сработал: {e}")
+            return False
+
+
+# ============================================================================
+# Быстрая транскрибация через faster-whisper
+# ============================================================================
 
 class WhisperTranscriber:
-    """Распознавание речи с помощью Whisper"""
-    
     def __init__(self, model_size="base", device="cpu"):
         self.model_size = model_size
         self.device = device
         self.model = None
         self._lock = threading.Lock()
-        
+
+    def configure(self, model_size=None, device=None):
+        with self._lock:
+            if model_size is not None:
+                self.model_size = model_size
+            if device is not None:
+                self.device = device
+            self.model = None
+            log.info(f"Транскрибер переконфигурирован: {self.model_size}/{self.device}")
+
     def load_model(self):
-        """Загрузить модель (ленивая загрузка)"""
         if self.model is not None:
             return
-            
-        try:
-            from faster_whisper import WhisperModel
-            log.info(f"Загрузка модели Whisper {self.model_size}...")
-            
-            # Определяем вычислительное устройство
-            compute_type = "int8" if self.device == "cpu" else "float16"
-            
-            self.model = WhisperModel(
-                self.model_size,
-                device=self.device,
-                compute_type=compute_type,
-                download_root=os.path.join(os.path.expanduser("~"), ".cache", "whisper")
-            )
-            log.info("Модель Whisper загружена")
-            
-        except Exception as e:
-            log.error(f"Ошибка загрузки модели: {e}")
-            raise
-            
+        with self._lock:
+            if self.model is not None:
+                return
+            try:
+                from faster_whisper import WhisperModel
+                log.info(f"Загрузка модели Whisper {self.model_size} ({self.device})...")
+                compute_type = "int8" if self.device == "cpu" else "float16"
+                cpu_threads = min(8, os.cpu_count() or 4)
+                model = WhisperModel(
+                    self.model_size,
+                    device=self.device,
+                    compute_type=compute_type,
+                    cpu_threads=cpu_threads,
+                    download_root=os.path.join(os.path.expanduser("~"), ".cache", "whisper"),
+                )
+                # Прогрев модели коротким тихим буфером, чтобы первая диктовка была мгновенной
+                try:
+                    silent = np.zeros(3200, dtype=np.float32)
+                    segs, _ = model.transcribe(silent, beam_size=1, vad_filter=False)
+                    list(segs)
+                except Exception:
+                    pass
+                self.model = model
+                log.info("Модель Whisper загружена и прогрета")
+            except Exception as e:
+                log.error(f"Ошибка загрузки модели: {e}")
+                raise
+
+    @staticmethod
+    def _trim_silence(audio: np.ndarray, sample_rate: int = 16000, threshold: float = 0.008) -> np.ndarray:
+        """Обрезать тишину в начале и конце записи с запасом 120мс для ускорения Whisper."""
+        if len(audio) < sample_rate // 2:
+            return audio
+        abs_audio = np.abs(audio)
+        active = np.where(abs_audio > threshold)[0]
+        if len(active) == 0:
+            return audio
+        pad = int(0.12 * sample_rate)
+        start = max(0, int(active[0]) - pad)
+        end = min(len(audio), int(active[-1]) + pad)
+        return audio[start:end]
+
     def transcribe(self, audio: np.ndarray, language: str = "ru") -> str:
-        """Распознать аудио в текст"""
         if len(audio) == 0:
             return ""
-            
         self.load_model()
-        
+        t0 = time.perf_counter()
+        trimmed = self._trim_silence(audio)
         try:
             with self._lock:
-                segments, info = self.model.transcribe(
-                    audio, 
+                segments, _info = self.model.transcribe(
+                    trimmed,
                     language=language if language != "auto" else None,
                     task="transcribe",
-                    beam_size=5,
-                    best_of=5,
-                    condition_on_previous_text=True
+                    beam_size=1,
+                    best_of=1,
+                    vad_filter=True,
+                    vad_parameters={"min_silence_duration_ms": 300},
+                    condition_on_previous_text=False,
+                    without_timestamps=True,
                 )
-                
-                text = " ".join([segment.text for segment in segments]).strip()
-                log.info(f"Распознано: '{text[:50]}...'" if len(text) > 50 else f"Распознано: '{text}'")
+                text = " ".join(segment.text.strip() for segment in segments if segment.text).strip()
+                dt = time.perf_counter() - t0
+                preview = f"{text[:50]}..." if len(text) > 50 else text
+                log.info(f"Распознано за {dt:.2f}с: '{preview}'")
                 return text
-                
         except Exception as e:
             log.error(f"Ошибка распознавания: {e}")
-            return ""
+            raise
 
 
-class DictationPopup:
-    """Управление всплывающим окном диктовки"""
-    
-    def __init__(self, app):
-        self.app = app
-        self.window = None
-        self.hwnd = None
-        
-    def create(self):
-        """Создать окно"""
-        if sys.platform != 'win32':
-            return
-            
-        self.window = webview.create_window(
-            'Voice Dictation',
-            self._get_html(),
-            width=500,
-            height=120,
-            x=OFFSCREEN,
-            y=OFFSCREEN,
-            frameless=True,
-            on_top=True,
-            resizable=False,
-            background_color='#1a1a2e'
-        )
-        
-    def _get_html(self) -> str:
-        """HTML для окна"""
-        return f"""
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <style>
-        * {{ margin: 0; padding: 0; box-sizing: border-box; }}
-        body {{
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 100%);
-            color: #eaeaea;
-            height: 100vh;
-            display: flex;
-            flex-direction: column;
-            padding: 16px;
-            overflow: hidden;
-        }}
-        .header {{
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            margin-bottom: 12px;
-        }}
-        .icon {{
-            width: 24px;
-            height: 24px;
-            border-radius: 50%;
-            background: linear-gradient(135deg, #e94560 0%, #ff6b6b 100%);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            animation: pulse 1.5s ease-in-out infinite;
-        }}
-        .icon::before {{
-            content: '';
-            width: 10px;
-            height: 10px;
-            background: white;
-            border-radius: 50%;
-        }}
-        @keyframes pulse {{
-            0%, 100% {{ transform: scale(1); opacity: 1; }}
-            50% {{ transform: scale(1.1); opacity: 0.8; }}
-        }}
-        .title {{
-            font-size: 14px;
-            font-weight: 500;
-            color: #a0a0a0;
-        }}
-        .timer {{
-            margin-left: auto;
-            font-size: 12px;
-            color: #e94560;
-            font-variant-numeric: tabular-nums;
-        }}
-        .text-container {{
-            flex: 1;
-            background: rgba(255,255,255,0.05);
-            border-radius: 8px;
-            padding: 12px;
-            overflow: hidden;
-        }}
-        .text {{
-            font-size: 16px;
-            line-height: 1.4;
-            color: #eaeaea;
-            min-height: 1.4em;
-        }}
-        .text:empty::before {{
-            content: 'Говорите...';
-            color: #666;
-        }}
-        .tail {{
-            color: #888;
-        }}
-    </style>
-</head>
-<body>
-    <div class="header">
-        <div class="icon"></div>
-        <span class="title">Запись...</span>
-        <span class="timer" id="timer">0:00</span>
-    </div>
-    <div class="text-container">
-        <div class="text" id="text"></div>
-    </div>
-    <script>
-        let startTime = Date.now();
-        let timerInterval = setInterval(() => {{
-            const elapsed = Math.floor((Date.now() - startTime) / 1000);
-            const minutes = Math.floor(elapsed / 60);
-            const seconds = elapsed % 60;
-            document.getElementById('timer').textContent = 
-                minutes + ':' + seconds.toString().padStart(2, '0');
-        }}, 100);
-        
-        window.updateText = function(committed, tail) {{
-            const textEl = document.getElementById('text');
-            if (tail) {{
-                textEl.innerHTML = committed + '<span class="tail">' + tail + '</span>';
-            }} else {{
-                textEl.textContent = committed || '';
-            }}
-        }};
-        
-        window.setRecording = function(recording) {{
-            document.querySelector('.title').textContent = recording ? 'Запись...' : 'Обработка...';
-            document.querySelector('.icon').style.animation = recording ? 'pulse 1.5s ease-in-out infinite' : 'none';
-        }};
-    </script>
-</body>
-</html>
-        """
-        
-    def show(self):
-        """Показать окно"""
-        if not self.window or sys.platform != 'win32':
-            return
-            
-        try:
-            import ctypes
-            user32 = ctypes.windll.user32
-            
-            # Получить hwnd окна
-            if not self.hwnd:
-                self.hwnd = self._find_window()
-                if self.hwnd:
-                    self._setup_window()
-                    
-            if self.hwnd:
-                # Позиционировать окно
-                x, y = self._get_position()
-                user32.SetWindowPos(
-                    self.hwnd, HWND_TOPMOST,
-                    x, y, 500, 120,
-                    SWP_SHOWWINDOW | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER
-                )
-                
-        except Exception as e:
-            log.error(f"Ошибка показа окна: {e}")
-            
-    def hide(self):
-        """Скрыть окно"""
-        if not self.hwnd or sys.platform != 'win32':
-            return
-            
-        try:
-            ctypes.windll.user32.SetWindowPos(
-                self.hwnd, HWND_TOPMOST,
-                OFFSCREEN, OFFSCREEN, 0, 0,
-                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER
-            )
-        except Exception as e:
-            log.error(f"Ошибка скрытия окна: {e}")
-            
-    def update_text(self, committed: str, tail: str = ""):
-        """Обновить текст в окне"""
-        if self.window:
-            try:
-                self.window.evaluate_js(f"updateText({json.dumps(committed)}, {json.dumps(tail)})")
-            except:
-                pass
-                
-    def set_recording(self, recording: bool):
-        """Установить статус записи"""
-        if self.window:
-            try:
-                self.window.evaluate_js(f"setRecording({str(recording).lower()})")
-            except:
-                pass
-                
-    def _find_window(self) -> int:
-        """Найти hwnd окна"""
-        import ctypes
-        from ctypes import wintypes
-        
-        user32 = ctypes.windll.user32
-        found = []
-        
-        @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-        def check(hwnd, _):
-            pid = wintypes.DWORD()
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-            if pid.value == os.getpid():
-                length = user32.GetWindowTextLengthW(hwnd)
-                buffer = ctypes.create_unicode_buffer(length + 1)
-                user32.GetWindowTextW(hwnd, buffer, length + 1)
-                if buffer.value == 'Voice Dictation':
-                    found.append(hwnd)
-                    return False
-            return True
-            
-        user32.EnumWindows(check, 0)
-        return found[0] if found else None
-        
-    def _setup_window(self):
-        """Настроить стили окна"""
-        if not self.hwnd:
-            return
-            
-        import ctypes
-        user32 = ctypes.windll.user32
-        
-        # Получить текущие стили
-        style = user32.GetWindowLongW(self.hwnd, GWL_EXSTYLE)
-        # Добавить TOOLWINDOW и NOACTIVATE, убрать APPWINDOW
-        style = (style | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) & ~WS_EX_APPWINDOW
-        user32.SetWindowLongW(self.hwnd, GWL_EXSTYLE, style)
-        
-    def _get_position(self) -> tuple:
-        """Получить позицию окна (центр внизу экрана)"""
-        import ctypes
-        from ctypes import wintypes
-        
-        user32 = ctypes.windll.user32
-        
-        class RECT(ctypes.Structure):
-            _fields_ = [('left', wintypes.LONG), ('top', wintypes.LONG),
-                       ('right', wintypes.LONG), ('bottom', wintypes.LONG)]
-            
-        # Получить разрешение экрана
-        width = user32.GetSystemMetrics(0)
-        height = user32.GetSystemMetrics(1)
-        
-        # Центрировать окно
-        window_width = 500
-        x = (width - window_width) // 2
-        y = height - 150  # Отступ снизу
-        
-        return x, y
+# ============================================================================
+# Ядро приложения
+# ============================================================================
 
+class VoiceDictationCore:
+    """Ядро приложения без привязки к конкретному GUI"""
 
-class VoiceDictationApp:
-    """Главное приложение"""
-    
     def __init__(self):
         self.settings = self._load_settings()
         self.recorder = AudioRecorder()
@@ -509,216 +757,292 @@ class VoiceDictationApp:
             device=self.settings.device
         )
         self.inserter = TextInserter()
-        self.popup = DictationPopup(self)
-        
+
         self.is_recording = False
         self.is_pressed = False
-        self.text_queue = queue.Queue()
-        self.preview_text = ""
-        self.committed_text = ""
-        
+        self._recording_gen = 0
+        self._pending_start_timer = None
+        self._combo_pressed = False
+        self._pressed_keys: Set[str] = set()
+        self._state_lock = threading.Lock()
+        self._history_lock = threading.Lock()
+
         self.keyboard_listener = None
-        self.webview_window = None
-        
-        # Загрузить модель заранее
-        threading.Thread(target=self.transcriber.load_model, daemon=True).start()
-        
+        self._stop_requested = threading.Event()
+        self._status_queue = queue.Queue()
+        self.on_status_change = None
+        self.on_text_ready = None
+
     def _load_settings(self) -> Settings:
-        """Загрузить настройки из файла"""
         config_path = Path.home() / ".voice_dictation" / "settings.json"
         if config_path.exists():
             try:
                 data = json.loads(config_path.read_text(encoding='utf-8'))
                 return Settings.from_dict(data)
-            except:
-                pass
+            except Exception as e:
+                log.warning(f"Ошибка загрузки настроек: {e}")
         return Settings()
-        
-    def _save_settings(self):
-        """Сохранить настройки"""
+
+    def save_settings(self):
         config_path = Path.home() / ".voice_dictation" / "settings.json"
         config_path.parent.mkdir(parents=True, exist_ok=True)
-        config_path.write_text(json.dumps(self.settings.to_dict(), indent=2), encoding='utf-8')
-        
+        try:
+            config_path.write_text(json.dumps(self.settings.to_dict(), indent=2, ensure_ascii=False), encoding='utf-8')
+        except Exception as e:
+            log.error(f"Ошибка сохранения настроек: {e}")
+
+    def update_settings(self, **kwargs):
+        old_model = self.settings.model_size
+        old_device = self.settings.device
+        for k, v in kwargs.items():
+            if hasattr(self.settings, k):
+                if k == 'trigger_key':
+                    v = normalize_trigger_key(v)
+                    if not is_valid_trigger(v):
+                        continue
+                setattr(self.settings, k, v)
+        if self.settings.model_size != old_model or self.settings.device != old_device:
+            self.transcriber.configure(model_size=self.settings.model_size, device=self.settings.device)
+            threading.Thread(target=self._preload_model, daemon=True).start()
+        self.save_settings()
+        log.info(f"Настройки обновлены: {kwargs}")
+
     def start(self):
-        """Запустить приложение"""
         log.info("Запуск Voice Dictation...")
-        
-        # Создать popup окно
-        self.popup.create()
-        
-        # Запустить слушатель клавиатуры
         self._start_keyboard_listener()
-        
-        # Запустить поток обработки
-        threading.Thread(target=self._process_loop, daemon=True).start()
-        
-        # Запустить webview
-        webview.start(self._on_webview_ready, debug=False)
-        
-    def _on_webview_ready(self):
-        """Callback при готовности webview"""
-        log.info("Webview готов")
-        
+        threading.Thread(target=self._preload_model, daemon=True).start()
+        self._run_status_loop()
+
+    def _run_status_loop(self):
+        while not self._stop_requested.is_set():
+            try:
+                status = self._status_queue.get(timeout=0.1)
+                if self.on_status_change:
+                    self.on_status_change(status)
+            except queue.Empty:
+                pass
+
+    def _preload_model(self):
+        self._status_queue.put({'type': 'model_loading'})
+        try:
+            self.transcriber.load_model()
+            self._status_queue.put({'type': 'model_ready'})
+        except Exception as e:
+            log.warning(f"Предзагрузка модели не удалась: {e}")
+            self._status_queue.put({'type': 'model_error', 'error': str(e)})
+
     def _start_keyboard_listener(self):
-        """Запустить слушатель клавиатуры"""
         from pynput import keyboard
-        
+
         def on_press(key):
-            if self._is_trigger_key(key) and not self.is_pressed:
-                self.is_pressed = True
-                if not self.is_recording:
-                    self._start_recording()
-                    
+            try:
+                self._handle_press(key)
+            except Exception as e:
+                log.error(f"Ошибка в обработке нажатия: {e}")
+
         def on_release(key):
-            if self._is_trigger_key(key) and self.is_pressed:
-                self.is_pressed = False
-                if self.is_recording:
-                    self._stop_recording()
-                    
+            try:
+                self._handle_release(key)
+            except Exception as e:
+                log.error(f"Ошибка в обработке отпускания: {e}")
+
         self.keyboard_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
         self.keyboard_listener.daemon = True
         self.keyboard_listener.start()
-        log.info(f"Слушатель клавиатуры запущен (клавиша: {self.settings.trigger_key})")
-        
+        log.info(f"Слушатель клавиатуры запущен (клавиша: {format_trigger_key(self.settings.trigger_key)}, режим: {self.settings.activation_mode})")
+
     def _is_trigger_key(self, key) -> bool:
-        """Проверить, является ли клавиша триггером"""
-        if self.settings.trigger_key == 'ctrl':
-            return key in (keyboard.Key.ctrl_l, keyboard.Key.ctrl_r)
-        elif self.settings.trigger_key == 'shift':
-            return key in (keyboard.Key.shift, keyboard.Key.shift_l, keyboard.Key.shift_r)
-        return False
-        
-    def _start_recording(self):
-        """Начать запись"""
-        self.is_recording = True
-        self.preview_text = ""
-        self.committed_text = ""
-        
-        log.info("Начало записи")
-        
-        # Показать окно
-        if self.settings.show_popup:
-            self.popup.set_recording(True)
-            self.popup.show()
-            
-        # Начать запись аудио
-        self.recorder.start()
-        
-    def _stop_recording(self):
-        """Остановить запись и обработать"""
-        self.is_recording = False
-        
-        log.info("Остановка записи")
-        
-        # Обновить UI
-        self.popup.set_recording(False)
-        self.popup.update_text("Обработка...", "")
-        
-        # Получить аудио
-        audio = self.recorder.stop()
-        
-        if len(audio) > 0:
-            # Распознать в отдельном потоке
-            threading.Thread(
-                target=self._transcribe_and_insert,
-                args=(audio,),
-                daemon=True
-            ).start()
+        name = pynput_key_to_name(key)
+        if not name:
+            return False
+        parts = normalize_trigger_key(self.settings.trigger_key).split('+')
+        return any(_matches_part(p, {name}) for p in parts)
+
+    def _is_trigger_active(self) -> bool:
+        parts = normalize_trigger_key(self.settings.trigger_key).split('+')
+        return all(_matches_part(p, self._pressed_keys) for p in parts)
+
+    def _handle_press(self, key):
+        name = pynput_key_to_name(key)
+        if not name:
+            return
+
+        # Escape отменяет активную запись
+        if name == 'esc' and self.is_recording:
+            self._cancel_recording()
+            return
+
+        was_already_down = name in self._pressed_keys
+        self._pressed_keys.add(name)
+
+        parts = normalize_trigger_key(self.settings.trigger_key).split('+')
+        is_combo = len(parts) > 1
+
+        if self.settings.activation_mode == "toggle":
+            if not was_already_down and self._is_trigger_active() and not self.is_pressed:
+                self.is_pressed = True
+                if self.is_recording:
+                    self._stop_recording()
+                else:
+                    self._start_recording()
+            return
+
+        # Режим "hold" (удерживать)
+        if is_combo:
+            if self._is_trigger_active() and not self.is_pressed:
+                self.is_pressed = True
+                self._start_recording()
         else:
-            self.popup.hide()
-            
-    def _transcribe_and_insert(self, audio: np.ndarray):
-        """Распознать и вставить текст"""
+            if not self._is_trigger_key(key):
+                if self.is_pressed and not self.is_recording and self._pending_start_timer:
+                    self._combo_pressed = True
+                    self._cancel_pending_start()
+                return
+            if self.is_pressed:
+                return
+            self.is_pressed = True
+            self._combo_pressed = False
+            # Небольшая задержка 90мс для одиночных модификаторов, чтобы Ctrl+C/Ctrl+V не запускали диктовку
+            delay = 0.09 if parts[0] in ('ctrl', 'shift', 'alt', 'cmd') else 0.02
+            self._pending_start_timer = threading.Timer(delay, self._on_start_timer)
+            self._pending_start_timer.daemon = True
+            self._pending_start_timer.start()
+
+    def _on_start_timer(self):
+        if not self.is_pressed or self._combo_pressed:
+            return
+        self._start_recording()
+
+    def _cancel_pending_start(self):
+        if self._pending_start_timer:
+            self._pending_start_timer.cancel()
+            self._pending_start_timer = None
+
+    def _start_recording(self):
+        with self._state_lock:
+            if self.is_recording:
+                return
+            self._recording_gen += 1
+            self.is_recording = True
+            gen = self._recording_gen
         try:
-            # Распознать
-            text = self.transcriber.transcribe(audio, self.settings.language)
-            
-            if text:
-                self.popup.update_text(text, "")
-                time.sleep(0.3)  # Показать результат
-                
-                # Вставить текст
-                if self.settings.auto_paste:
-                    result = self.inserter.insert(text)
-                    log.info(f"Результат вставки: {result}")
-                    
-                # Сохранить в историю
-                self._save_to_history(text)
-                
-            else:
-                self.popup.update_text("Не удалось распознать", "")
-                time.sleep(1)
-                
+            self.recorder.start()
         except Exception as e:
-            log.error(f"Ошибка обработки: {e}")
-            self.popup.update_text("Ошибка", "")
-            time.sleep(1)
-            
-        finally:
-            self.popup.hide()
-            
-    def _process_loop(self):
-        """Цикл обработки"""
-        while True:
-            try:
-                task = self.text_queue.get(timeout=1.0)
-                # Обработка задач
-            except queue.Empty:
-                continue
-                
+            log.error(f"Ошибка старта записи: {e}")
+            self.is_recording = False
+            self._status_queue.put({'type': 'error', 'gen': gen})
+            if self.settings.play_sounds:
+                _play_beep('error')
+            return
+
+        self._status_queue.put({'type': 'recording_started', 'gen': gen})
+        if self.settings.play_sounds:
+            _play_beep('start')
+        log.info(f"Начало записи (gen={gen})")
+
+    def _cancel_recording(self):
+        self._cancel_pending_start()
+        if self.is_recording:
+            self.is_recording = False
+            self.recorder.stop()
+            self.is_pressed = False
+            self._status_queue.put({'type': 'recording_cancelled'})
+            if self.settings.play_sounds:
+                _play_beep('cancel')
+            log.info("Запись отменена")
+
+    def _handle_release(self, key):
+        name = pynput_key_to_name(key)
+        if name:
+            self._pressed_keys.discard(name)
+            # Также очистить общие алиасы если отпущен левый/правый
+            alias = _MODIFIER_ALIASES.get(name)
+            if alias:
+                self._pressed_keys.discard(alias)
+
+        if self.settings.activation_mode == "toggle":
+            if not self._is_trigger_active():
+                self.is_pressed = False
+            return
+
+        # Режим "hold"
+        if not self._is_trigger_active():
+            self._cancel_pending_start()
+            self.is_pressed = False
+            if self.is_recording:
+                self._stop_recording()
+
+    def _stop_recording(self):
+        with self._state_lock:
+            if not self.is_recording:
+                return
+            self.is_recording = False
+            gen = self._recording_gen
+
+        self._status_queue.put({'type': 'processing', 'gen': gen})
+        if self.settings.play_sounds:
+            _play_beep('stop')
+        audio = self.recorder.stop()
+
+        if len(audio) < int(0.25 * self.recorder.sample_rate):
+            self._status_queue.put({'type': 'too_short', 'gen': gen})
+            if self.settings.play_sounds:
+                _play_beep('cancel')
+            return
+
+        threading.Thread(target=self._transcribe_and_insert, args=(audio, gen), daemon=True).start()
+
+    def _transcribe_and_insert(self, audio: np.ndarray, gen: int):
+        try:
+            text = self.transcriber.transcribe(audio, self.settings.language)
+            if text:
+                if self.settings.auto_paste:
+                    self.inserter.insert(text)
+                if self.settings.play_sounds:
+                    _play_beep('done')
+                self._status_queue.put({'type': 'text_ready', 'text': text, 'gen': gen})
+                self._save_to_history(text)
+            else:
+                self._status_queue.put({'type': 'not_recognized', 'gen': gen})
+        except Exception as e:
+            log.error(f"Ошибка транскрибации: {e}")
+            if self.settings.play_sounds:
+                _play_beep('error')
+            self._status_queue.put({'type': 'error', 'gen': gen})
+
     def _save_to_history(self, text: str):
-        """Сохранить в историю"""
         if not self.settings.history_enabled:
             return
-            
-        history_path = Path.home() / ".voice_dictation" / "history.json"
-        history_path.parent.mkdir(parents=True, exist_ok=True)
-        
-        history = []
-        if history_path.exists():
+        with self._history_lock:
+            history_path = Path.home() / ".voice_dictation" / "history.json"
+            history_path.parent.mkdir(parents=True, exist_ok=True)
+            history = []
+            if history_path.exists():
+                try:
+                    history = json.loads(history_path.read_text(encoding='utf-8'))
+                except Exception:
+                    pass
+            history.insert(0, {
+                'text': text,
+                'timestamp': time.time(),
+                'date': time.strftime('%Y-%m-%d %H:%M:%S')
+            })
+            history = history[:100]
             try:
-                history = json.loads(history_path.read_text(encoding='utf-8'))
-            except:
-                pass
-                
-        history.insert(0, {
-            'text': text,
-            'timestamp': time.time(),
-            'date': time.strftime('%Y-%m-%d %H:%M:%S')
-        })
-        
-        # Ограничить до 100 записей
-        history = history[:100]
-        
-        history_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding='utf-8')
-        
-    def update_settings(self, **kwargs):
-        """Обновить настройки"""
-        for key, value in kwargs.items():
-            if hasattr(self.settings, key):
-                setattr(self.settings, key, value)
-        self._save_settings()
-        
+                history_path.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding='utf-8')
+            except Exception as e:
+                log.error(f"Ошибка сохранения истории: {e}")
+
     def stop(self):
-        """Остановить приложение"""
+        self._stop_requested.set()
+        self._cancel_recording()
         if self.keyboard_listener:
-            self.keyboard_listener.stop()
-        if self.is_recording:
-            self.recorder.stop()
-
-
-def main():
-    """Главная функция"""
-    app = VoiceDictationApp()
-    
-    try:
-        app.start()
-    except KeyboardInterrupt:
-        log.info("Приложение остановлено пользователем")
-    finally:
-        app.stop()
+            try:
+                self.keyboard_listener.stop()
+            except Exception:
+                pass
 
 
 if __name__ == '__main__':
-    main()
+    core = VoiceDictationCore()
+    core.start()
