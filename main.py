@@ -349,7 +349,7 @@ class VoiceDictationApp:
         self.core = VoiceDictationCore()
         self.core.on_status_change = self._on_status_change
         self.root = tk.Tk()
-        self.is_minimized = True
+        self.is_minimized = False
         self.popup = AquaPopup(self.root, opacity=self.core.settings.popup_opacity)
         self.current_text = ""
         self.tray_icon = None
@@ -479,8 +479,6 @@ class VoiceDictationApp:
         )
         self.model_info_label.pack(side=tk.BOTTOM, pady=(14, 0))
         self._refresh_model_info()
-
-        self.root.withdraw()
 
     def _add_instruction_row(self, parent, num: str, text: str) -> tk.Label:
         row = tk.Frame(parent, bg=COLORS['bg_card'])
@@ -1061,7 +1059,33 @@ class HistoryWindow:
                 messagebox.showerror("Ошибка", f"Не удалось очистить: {e}", parent=self.window)
 
 
+def _ensure_single_instance() -> bool:
+    """Если приложение уже запущено — вывести его окно на передний план и вернуть False."""
+    if sys.platform != 'win32':
+        return True
+    try:
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        mutex = kernel32.CreateMutexW(None, False, "Local\\VoiceDictation_SingleInstance_Mutex")
+        ERROR_ALREADY_EXISTS = 183
+        if mutex and kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+            hwnd = user32.FindWindowW(None, "Voice Dictation")
+            if hwnd:
+                SW_RESTORE = 9
+                user32.ShowWindow(hwnd, SW_RESTORE)
+                user32.SetForegroundWindow(hwnd)
+            return False
+        # Держим ссылку на mutex до конца работы процесса
+        global _INSTANCE_MUTEX
+        _INSTANCE_MUTEX = mutex
+    except Exception:
+        pass
+    return True
+
+
 def main():
+    if not _ensure_single_instance():
+        return
     app = VoiceDictationApp()
     app.run()
 
