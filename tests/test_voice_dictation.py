@@ -6,7 +6,6 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-sys.path.insert(0, r"C:/OS/VoiceDictation")
 
 from voice_dictation import (
     Settings,
@@ -25,8 +24,8 @@ from voice_dictation import (
 class TestSettings(unittest.TestCase):
     def test_defaults(self):
         s = Settings()
-        self.assertEqual(s.trigger_key, "ctrl")
-        self.assertEqual(s.activation_mode, "hold")
+        self.assertEqual(s.trigger_key, "f9")
+        self.assertEqual(s.activation_mode, "hybrid")
         self.assertEqual(s.language, "ru")
         self.assertTrue(s.show_popup)
         self.assertTrue(s.auto_paste)
@@ -122,12 +121,73 @@ class TestRecordingGeneration(unittest.TestCase):
         self.core._state_lock = threading.Lock()
         self.core._status_queue = queue.Queue()
         self.core.recorder = MagicMock()
+        self.core.busy = False
+        self.core._pending_modifier = None
+        self.core._event_time = 1.0
+        self.core.recorder.sample_rate = 16000
+        self.core.recorder.stop.return_value = np.zeros(100, dtype=np.float32)
+
+    def test_tap_keeps_recording_until_next_press(self):
+        from pynput.keyboard import Key
+        self.core._handle_press(Key.f9)
+        self.core._event_time += .1
+        self.core._handle_release(Key.f9)
+        self.assertTrue(self.core.is_recording)
+        self.core._handle_press(Key.f9)
+        self.assertFalse(self.core.is_recording)
+        self.core.recorder.stop.assert_called_once()
+
+    def test_hold_ignores_repeat(self):
+        from pynput.keyboard import Key
+        self.core._handle_press(Key.f9)
+        self.core._event_time += .6
+        self.core._handle_press(Key.f9)
+        self.assertTrue(self.core.is_recording)
+        self.core._handle_release(Key.f9)
+        self.assertFalse(self.core.is_recording)
+        self.core.recorder.start.assert_called_once()
+
+    def test_cancel_discards_audio(self):
+        from pynput.keyboard import Key
+        self.core._handle_press(Key.f9)
+        self.core._handle_press(Key.esc)
+        self.core._handle_release(Key.f9)
+        self.assertFalse(self.core.is_recording)
+        self.assertFalse(self.core.busy)
+        self.core.recorder.stop.assert_called_once()
 
     def test_new_recording_increments_gen(self):
         self.core._recording_gen = 5
         self.core._start_recording()
         self.assertEqual(self.core._recording_gen, 6)
         self.assertTrue(self.core.is_recording)
+
+    def test_modifiers_are_sided_and_ignore_shortcuts(self):
+        for key in ('ctrl_l','ctrl_r','alt_l','alt_r'):
+            self.core.settings.trigger_key = key
+            other = key[:-1] + ('r' if key.endswith('l') else 'l')
+            self.core._handle_press(other)
+            self.core._handle_release(other)
+            self.core._handle_press(key)
+            self.core._handle_press('c')
+            self.core._handle_release('c')
+            self.core._handle_release(key)
+            self.assertFalse(self.core.is_recording)
+            self.core._handle_press(key)
+            self.core._handle_release(key)
+            self.assertTrue(self.core.is_recording)
+            self.core._handle_press(key)
+            self.core._handle_release(key)
+            self.assertFalse(self.core.is_recording)
+
+    def test_multikey_hold(self):
+        self.core.settings.trigger_key='ctrl_l+alt_r+shift_l+vk_186'
+        for name in ('ctrl_l','alt_r','shift_l','vk_186'):
+            self.core._handle_press(name)
+        self.assertTrue(self.core.is_recording)
+        self.core._event_time += 1
+        self.core._handle_release('ctrl_l')
+        self.assertFalse(self.core.is_recording)
 
     def test_toggle_mode_starts_and_stops(self):
         from pynput import keyboard

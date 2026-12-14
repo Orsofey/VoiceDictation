@@ -120,14 +120,36 @@ def normalize_trigger_key(key: str) -> str:
     return '+'.join(seen)
 
 
+_VK = {0xA0:'shift_l',0xA1:'shift_r',0xA2:'ctrl_l',0xA3:'ctrl_r',
+       0xA4:'alt_l',0xA5:'alt_r',91:'cmd_l',92:'cmd_r',27:'esc',32:'space',
+       9:'tab',20:'caps_lock',45:'insert',19:'pause',144:'num_lock',145:'scroll_lock'}
+_VK.update({112+i:f'f{i+1}' for i in range(24)})
+_VK.update({i:chr(i).lower() for i in [*range(48,58),*range(65,91)]})
+SINGLE_KEYS.update(set(_VK.values()) - {'esc'})
+
+
+def vk_name(code):
+    return _VK.get(code, f'vk_{code}')
+
+
+def vk_label(code):
+    scan = ctypes.windll.user32.MapVirtualKeyW(code, 4)
+    data = ((scan & 255) << 16) | (0x1000000 if scan > 255 else 0)
+    buf = ctypes.create_unicode_buffer(64)
+    ctypes.windll.user32.GetKeyNameTextW(data, buf, 64)
+    return buf.value or f'VK {code}'
+
+
 def is_valid_trigger(key: str) -> bool:
     """Проверить, что строка горячей клавиши корректна."""
     norm = normalize_trigger_key(key)
     parts = norm.split('+')
-    if not parts or len(parts) > 3:
+    if not key or not parts:
         return False
     for part in parts:
         if part in SINGLE_KEYS:
+            continue
+        if part.startswith('vk_') and part[3:].isdigit() and 0 < int(part[3:]) < 255:
             continue
         if len(part) == 1 and part.isalnum():
             continue
@@ -143,6 +165,8 @@ def format_trigger_key(key: str) -> str:
     for p in parts:
         if p in _KEY_LABELS:
             formatted.append(_KEY_LABELS[p])
+        elif p.startswith('vk_') and p[3:].isdigit():
+            formatted.append(vk_label(int(p[3:])))
         else:
             formatted.append(p.upper())
     return ' + '.join(formatted)
@@ -300,7 +324,7 @@ def _play_beep(kind: str):
         import winsound
         wav_bytes = _get_sound_bytes(kind)
         if wav_bytes:
-            winsound.PlaySound(wav_bytes, winsound.SND_MEMORY | winsound.SND_ASYNC)
+            threading.Thread(target=winsound.PlaySound, args=(wav_bytes, winsound.SND_MEMORY), daemon=True).start()
     except Exception as e:
         log.debug(f"Не удалось воспроизвести звук {kind}: {e}")
 
@@ -311,13 +335,15 @@ def _play_beep(kind: str):
 
 @dataclass
 class Settings:
-    trigger_key: str = "ctrl"
-    activation_mode: str = "hold"  # "hold" (удерживать) или "toggle" (нажать/нажать)
+    trigger_key: str = "f9"
+    activation_mode: str = "hybrid"
+    microphone: str = ""
     language: str = "ru"
     show_popup: bool = True
     auto_paste: bool = True
     play_sounds: bool = True
-    model_size: str = "base"
+    model_size: str = "turbo"
+    vocabulary: str = ''
     device: str = "cpu"
     popup_opacity: float = 0.95
     history_enabled: bool = True
@@ -333,9 +359,9 @@ class Settings:
         inst = cls(**filtered)
         inst.trigger_key = normalize_trigger_key(inst.trigger_key)
         if not is_valid_trigger(inst.trigger_key):
-            inst.trigger_key = "ctrl"
-        if inst.activation_mode not in ("hold", "toggle"):
-            inst.activation_mode = "hold"
+            inst.trigger_key = "f9"
+        if inst.activation_mode not in ("hold", "toggle", "hybrid"):
+            inst.activation_mode = "hybrid"
         if inst.popup_opacity < 0.5:
             inst.popup_opacity = 0.5
         if inst.popup_opacity > 1.0:
@@ -360,9 +386,21 @@ class AudioRecorder:
         self._level_lock = threading.Lock()
         self._latest_level = 0.0
 
-    def start(self):
+    def devices(self):
         import pyaudio
-        self._pa = pyaudio.PyAudio()
+        if self._pa is None:
+            self._pa = pyaudio.PyAudio()
+        devices = {}
+        for i in range(self._pa.get_device_count()):
+            info = self._pa.get_device_info_by_index(i)
+            if info['maxInputChannels'] and info['hostApi'] == 0:
+                devices[info['name']] = i
+        return devices
+
+    def start(self, microphone=''):
+        import pyaudio
+        devices = self.devices()
+        index = devices[microphone] if microphone else None
         self.audio_buffer = []
         self.is_recording = True
 
@@ -384,10 +422,10 @@ class AudioRecorder:
             channels=1,
             rate=self.sample_rate,
             input=True,
+            input_device_index=index,
             frames_per_buffer=self.chunk_samples,
             stream_callback=callback
         )
-        self.stream.start_stream()
         log.info("Аудио запись начата")
 
     def stop(self):
@@ -403,13 +441,6 @@ class AudioRecorder:
                 pass
             finally:
                 self.stream = None
-        if self._pa:
-            try:
-                self._pa.terminate()
-            except Exception:
-                pass
-            finally:
-                self._pa = None
 
         if self.audio_buffer:
             audio = np.concatenate(self.audio_buffer)
@@ -679,18 +710,25 @@ class WhisperTranscriber:
                 log.info(f"Загрузка модели Whisper {self.model_size} ({self.device})...")
                 compute_type = "int8" if self.device == "cpu" else "float16"
                 cpu_threads = min(8, os.cpu_count() or 4)
+                cache = Path.home() / '.cache' / 'whisper'
+                snapshots = cache / f'models--Systran--faster-whisper-{self.model_size}' / 'snapshots'
+                local = next((str(p) for p in snapshots.glob('*') if all((p / f).is_file() for f in ('model.bin','config.json','tokenizer.json','vocabulary.txt'))), None)
+                if self.model_size == 'turbo' and (cache/'turbo-int8'/'model.bin').is_file():
+                    local = str(cache/'turbo-int8')
                 model = WhisperModel(
-                    self.model_size,
+                    local or self.model_size,
                     device=self.device,
                     compute_type=compute_type,
                     cpu_threads=cpu_threads,
-                    download_root=os.path.join(os.path.expanduser("~"), ".cache", "whisper"),
+                    download_root=str(cache),
                 )
                 # Прогрев модели коротким тихим буфером, чтобы первая диктовка была мгновенной
                 try:
                     silent = np.zeros(3200, dtype=np.float32)
-                    segs, _ = model.transcribe(silent, beam_size=1, vad_filter=False)
+                    segs, _ = model.transcribe(silent, language='ru', beam_size=1, vad_filter=False)
                     list(segs)
+                    from faster_whisper.vad import get_vad_model
+                    get_vad_model()
                 except Exception:
                     pass
                 self.model = model
@@ -713,29 +751,34 @@ class WhisperTranscriber:
         end = min(len(audio), int(active[-1]) + pad)
         return audio[start:end]
 
-    def transcribe(self, audio: np.ndarray, language: str = "ru") -> str:
+    def transcribe(self, audio: np.ndarray, language: str = "ru", vocabulary='') -> str:
         if len(audio) == 0:
             return ""
         self.load_model()
         t0 = time.perf_counter()
-        trimmed = self._trim_silence(audio)
+        peak = float(np.max(np.abs(audio)))
+        if peak < .001:
+            return ''
+        precise = self.model_size == 'turbo'
+        scaled = audio * min(6., .85 / peak) if peak < .1 else audio
+        trimmed = scaled if precise else self._trim_silence(scaled)
         try:
             with self._lock:
                 segments, _info = self.model.transcribe(
                     trimmed,
                     language=language if language != "auto" else None,
                     task="transcribe",
-                    beam_size=1,
-                    best_of=1,
+                    beam_size=1 if self.model_size == 'base' else 5,
+                    hotwords=vocabulary.strip()[:300] or None,
+                    temperature=0.0,
                     vad_filter=True,
-                    vad_parameters={"min_silence_duration_ms": 300},
-                    condition_on_previous_text=False,
-                    without_timestamps=True,
+                    vad_parameters={'min_silence_duration_ms': 550, 'speech_pad_ms': 350, 'threshold': .4},
+                    condition_on_previous_text=precise,
+                    without_timestamps=not precise,
                 )
                 text = " ".join(segment.text.strip() for segment in segments if segment.text).strip()
                 dt = time.perf_counter() - t0
-                preview = f"{text[:50]}..." if len(text) > 50 else text
-                log.info(f"Распознано за {dt:.2f}с: '{preview}'")
+                log.info(f"Распознано за {dt:.2f}с")
                 return text
         except Exception as e:
             log.error(f"Ошибка распознавания: {e}")
@@ -769,6 +812,13 @@ class VoiceDictationCore:
 
         self.keyboard_listener = None
         self._stop_requested = threading.Event()
+        self._events = queue.SimpleQueue()
+        self.busy = False
+        self.microphones = []
+        self.capture = None
+        self._physical = set()
+        self._blocked = set()
+        self._pending_modifier = None
         self._status_queue = queue.Queue()
         self.on_status_change = None
         self.on_text_ready = None
@@ -805,13 +855,38 @@ class VoiceDictationCore:
             self.transcriber.configure(model_size=self.settings.model_size, device=self.settings.device)
             threading.Thread(target=self._preload_model, daemon=True).start()
         self.save_settings()
-        log.info(f"Настройки обновлены: {kwargs}")
+        log.info('Настройки обновлены')
 
     def start(self):
         log.info("Запуск Voice Dictation...")
         self._start_keyboard_listener()
         threading.Thread(target=self._preload_model, daemon=True).start()
+        threading.Thread(target=self._input_loop, daemon=True).start()
         self._run_status_loop()
+
+    def _input_loop(self):
+        try:
+            self.microphones = list(self.recorder.devices())
+        except Exception:
+            log.exception('Микрофоны недоступны')
+        while not self._stop_requested.is_set():
+            try:
+                timeout = max(0, self._pending_modifier - time.monotonic()) if self._pending_modifier else None
+                event = self._events.get(timeout=timeout)
+            except queue.Empty:
+                self._finish_modifier()
+                continue
+            if event is None:
+                break
+            callback, key, self._event_time = event
+            try:
+                callback(key)
+            except Exception:
+                log.exception('Ошибка записи')
+                self._status_queue.put({'type':'error'})
+        self._cancel_recording()
+        if self.recorder._pa:
+            self.recorder._pa.terminate()
 
     def _run_status_loop(self):
         while not self._stop_requested.is_set():
@@ -833,23 +908,45 @@ class VoiceDictationCore:
 
     def _start_keyboard_listener(self):
         from pynput import keyboard
-
-        def on_press(key):
-            try:
-                self._handle_press(key)
-            except Exception as e:
-                log.error(f"Ошибка в обработке нажатия: {e}")
-
-        def on_release(key):
-            try:
-                self._handle_release(key)
-            except Exception as e:
-                log.error(f"Ошибка в обработке отпускания: {e}")
-
-        self.keyboard_listener = keyboard.Listener(on_press=on_press, on_release=on_release)
+        self.keyboard_listener = keyboard.Listener(win32_event_filter=self._filter_key)
         self.keyboard_listener.daemon = True
         self.keyboard_listener.start()
         log.info(f"Слушатель клавиатуры запущен (клавиша: {format_trigger_key(self.settings.trigger_key)}, режим: {self.settings.activation_mode})")
+
+    def _filter_key(self, msg, data):
+        # Skip synthetic Ctrl+V and use physical VKs independent of the layout.
+        if data.flags & 0x10 or data.scanCode == 0x21d:
+            return False
+        name = vk_name(data.vkCode)
+        down = msg in (0x100, 0x104)
+        repeat = down and name in self._physical
+        (self._physical.add if down else self._physical.discard)(name)
+        callback = self.capture
+        if not repeat:
+            if callback:
+                callback(name, down)
+                if down:
+                    self._blocked.add(name)
+            else:
+                parts = self.settings.trigger_key.split('+')
+                if down and (name == 'esc' and self.is_recording or
+                             name in parts and name not in _MODIFIER_ALIASES and
+                             not self.busy and
+                             all(_matches_part(p,self._physical) for p in parts)):
+                    self._blocked.add(name)
+                self._events.put((self._handle_press if down else self._handle_release, name, time.monotonic()))
+        if name in self._blocked:
+            if not down:
+                self._blocked.discard(name)
+            self.keyboard_listener.suppress_event()
+        return False
+
+    def _finish_modifier(self):
+        self._pending_modifier = None
+        if self.is_recording:
+            self._stop_recording()
+        else:
+            self._start_recording()
 
     def _is_trigger_key(self, key) -> bool:
         name = pynput_key_to_name(key)
@@ -863,12 +960,13 @@ class VoiceDictationCore:
         return all(_matches_part(p, self._pressed_keys) for p in parts)
 
     def _handle_press(self, key):
-        name = pynput_key_to_name(key)
+        name = key if isinstance(key,str) else pynput_key_to_name(key)
         if not name:
             return
 
         # Escape отменяет активную запись
         if name == 'esc' and self.is_recording:
+            self._pending_modifier = None
             self._cancel_recording()
             return
 
@@ -877,6 +975,30 @@ class VoiceDictationCore:
 
         parts = normalize_trigger_key(self.settings.trigger_key).split('+')
         is_combo = len(parts) > 1
+
+        if self.settings.activation_mode == 'hybrid':
+            if not is_combo and parts[0] in _MODIFIER_ALIASES:
+                if name != parts[0]:
+                    if self._pending_modifier:
+                        self._pending_modifier = None
+                        self.is_pressed = False
+                    elif self.is_pressed and self.is_recording:
+                        self._cancel_recording()
+                    return
+                if not self.busy and not was_already_down and len(self._pressed_keys)==1:
+                    self._down_at = self._event_time
+                    self.is_pressed = True
+                    self._pending_modifier = self._event_time + .095
+                return
+            if self.busy or was_already_down or self.is_pressed or name not in parts or not self._is_trigger_active():
+                return
+            self.is_pressed = True
+            self._down_at = self._event_time
+            if self.is_recording:
+                self._stop_recording()
+            else:
+                self._start_recording()
+            return
 
         if self.settings.activation_mode == "toggle":
             if not was_already_down and self._is_trigger_active() and not self.is_pressed:
@@ -926,9 +1048,10 @@ class VoiceDictationCore:
             self.is_recording = True
             gen = self._recording_gen
         try:
-            self.recorder.start()
+            self.recorder.start(self.settings.microphone)
         except Exception as e:
             log.error(f"Ошибка старта записи: {e}")
+            self.recorder.stop()
             self.is_recording = False
             self._status_queue.put({'type': 'error', 'gen': gen})
             if self.settings.play_sounds:
@@ -952,13 +1075,22 @@ class VoiceDictationCore:
             log.info("Запись отменена")
 
     def _handle_release(self, key):
-        name = pynput_key_to_name(key)
+        name = key if isinstance(key,str) else pynput_key_to_name(key)
         if name:
             self._pressed_keys.discard(name)
             # Также очистить общие алиасы если отпущен левый/правый
             alias = _MODIFIER_ALIASES.get(name)
             if alias:
                 self._pressed_keys.discard(alias)
+
+        if self.settings.activation_mode == 'hybrid':
+            if self.is_pressed and not self._is_trigger_active():
+                if getattr(self, '_pending_modifier', None):
+                    self._finish_modifier()
+                self.is_pressed = False
+                if self.is_recording and self._event_time - self._down_at >= 0.32:
+                    self._stop_recording()
+            return
 
         if self.settings.activation_mode == "toggle":
             if not self._is_trigger_active():
@@ -971,6 +1103,21 @@ class VoiceDictationCore:
             self.is_pressed = False
             if self.is_recording:
                 self._stop_recording()
+
+    def popup_action(self, cancel):
+        if self.is_recording:
+            self._events.put((self._popup_action, (self._recording_gen, cancel), time.monotonic()))
+
+    def _popup_action(self, request):
+        generation, cancel = request
+        if generation != self._recording_gen or not self.is_recording:
+            return
+        self._pending_modifier = None
+        self.is_pressed = False
+        if cancel:
+            self._cancel_recording()
+        else:
+            self._stop_recording()
 
     def _stop_recording(self):
         with self._state_lock:
@@ -990,18 +1137,23 @@ class VoiceDictationCore:
                 _play_beep('cancel')
             return
 
+        self.busy = True
+        self._target = ctypes.windll.user32.GetForegroundWindow()
         threading.Thread(target=self._transcribe_and_insert, args=(audio, gen), daemon=True).start()
 
     def _transcribe_and_insert(self, audio: np.ndarray, gen: int):
         try:
-            text = self.transcriber.transcribe(audio, self.settings.language)
+            text = self.transcriber.transcribe(audio, self.settings.language, self.settings.vocabulary)
+            if self._stop_requested.is_set():
+                return
             if text:
-                if self.settings.auto_paste:
-                    self.inserter.insert(text)
-                if self.settings.play_sounds:
-                    _play_beep('done')
-                self._status_queue.put({'type': 'text_ready', 'text': text, 'gen': gen})
                 self._save_to_history(text)
+                result = 'text_ready'
+                if self._target != ctypes.windll.user32.GetForegroundWindow() or not self.inserter.insert(text)['success']:
+                    import pyperclip
+                    pyperclip.copy(text)
+                    result = 'copied'
+                self._status_queue.put({'type': result, 'gen': gen})
             else:
                 self._status_queue.put({'type': 'not_recognized', 'gen': gen})
         except Exception as e:
@@ -1009,6 +1161,9 @@ class VoiceDictationCore:
             if self.settings.play_sounds:
                 _play_beep('error')
             self._status_queue.put({'type': 'error', 'gen': gen})
+
+        finally:
+            self.busy = False
 
     def _save_to_history(self, text: str):
         if not self.settings.history_enabled:
@@ -1035,7 +1190,7 @@ class VoiceDictationCore:
 
     def stop(self):
         self._stop_requested.set()
-        self._cancel_recording()
+        self._events.put(None)
         if self.keyboard_listener:
             try:
                 self.keyboard_listener.stop()
